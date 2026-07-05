@@ -5586,6 +5586,16 @@ impl Repository {
         })
     }
 
+    pub fn checkout_index_files(
+        &mut self,
+        paths: Vec<RepoPath>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        // GitCheckoutFiles predates index checkouts, so an empty commit identifies the index
+        // without changing the RPC protocol.
+        self.checkout_files("", paths, cx)
+    }
+
     pub fn show(&mut self, commit: String) -> oneshot::Receiver<Result<CommitDetails>> {
         let id = self.id;
         self.send_job("show", None, move |git_repo, _cx| async move {

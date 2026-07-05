@@ -382,6 +382,7 @@ When viewing files with changes, Zed displays diff hunks that can be expanded or
 | {#action git::Fetch}                      | {#kb git::Fetch}                      |
 | {#action git::Diff}                       | {#kb git::Diff}                       |
 | {#action git::Restore}                    | {#kb git::Restore}                    |
+| {#action git::DiscardFileChanges}         | {#kb git::DiscardFileChanges}         |
 | {#action git::RestoreFile}                | {#kb git::RestoreFile}                |
 | {#action git::Branch}                     | {#kb git::Branch}                     |
 | {#action git::Switch}                     | {#kb git::Switch}                     |

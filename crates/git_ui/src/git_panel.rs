@@ -812,6 +812,12 @@ struct BulkStaging {
     anchor: RepoPath,
 }
 
+#[derive(Clone, Copy)]
+enum FileCheckoutSource {
+    Head,
+    Index,
+}
+
 const MAX_PANEL_EDITOR_LINES: usize = 6;
 
 pub(crate) fn commit_message_editor(
@@ -1705,7 +1711,61 @@ impl GitPanel {
         }
     }
 
-    fn revert_selected(
+    fn discard_selected(
+        &mut self,
+        action: &git::DiscardFileChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path_style = self.project.read(cx).path_style(cx);
+        maybe!({
+            let list_entry = self.entries.get(self.selected_entry?)?.clone();
+            let entry = list_entry.status_entry()?.to_owned();
+            if !entry.status.staging().has_unstaged() || entry.status.is_conflicted() {
+                return Some(());
+            }
+
+            let skip_prompt = action.skip_prompt || entry.status.is_untracked();
+            let prompt = if skip_prompt {
+                Task::ready(Ok(0))
+            } else {
+                let prompt = window.prompt(
+                    PromptLevel::Warning,
+                    &format!(
+                        "Are you sure you want to discard changes to {}?",
+                        MarkdownInlineCode(
+                            entry
+                                .repo_path
+                                .file_name()
+                                .unwrap_or(entry.repo_path.display(path_style).as_ref())
+                        ),
+                    ),
+                    None,
+                    &["Discard Changes", "Cancel"],
+                    cx,
+                );
+                cx.background_spawn(prompt)
+            };
+
+            let this = cx.weak_entity();
+            window
+                .spawn(cx, async move |cx| {
+                    if prompt.await? != 0 {
+                        return anyhow::Ok(());
+                    }
+
+                    this.update_in(cx, |this, window, cx| {
+                        this.discard_entry(&entry, window, cx);
+                    })?;
+
+                    Ok(())
+                })
+                .detach();
+            Some(())
+        });
+    }
+
+    fn restore_selected(
         &mut self,
         action: &git::RestoreFile,
         window: &mut Window,
@@ -1723,7 +1783,7 @@ impl GitPanel {
                 let prompt = window.prompt(
                     PromptLevel::Warning,
                     &format!(
-                        "Are you sure you want to discard changes to {}?",
+                        "Are you sure you want to restore {} to its last committed state?",
                         MarkdownInlineCode(
                             entry
                                 .repo_path
@@ -1732,7 +1792,7 @@ impl GitPanel {
                         ),
                     ),
                     None,
-                    &["Discard Changes", "Cancel"],
+                    &["Restore File", "Cancel"],
                     cx,
                 );
                 cx.background_spawn(prompt)
@@ -1844,14 +1904,14 @@ impl GitPanel {
                 .repo_path_to_project_path(&entry.repo_path, cx)?;
             let workspace = self.workspace.clone();
 
-            if entry.status.staging().has_staged() {
-                self.change_file_stage(false, vec![entry.clone()], cx);
-            }
             let filename = path.path.file_name()?.to_string();
 
             if !entry.status.is_created() {
-                self.perform_checkout(vec![entry.clone()], window, cx);
+                self.perform_checkout(vec![entry.clone()], FileCheckoutSource::Head, window, cx);
             } else {
+                if entry.status.staging().has_staged() {
+                    self.change_file_stage(false, vec![entry.clone()], cx);
+                }
                 let prompt = prompt(&format!("Trash {}?", filename), None, window, cx);
                 cx.spawn_in(window, async move |_, cx| {
                     match prompt.await? {
@@ -1879,9 +1939,23 @@ impl GitPanel {
         });
     }
 
+    fn discard_entry(
+        &mut self,
+        entry: &GitStatusEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.status.is_untracked() {
+            self.revert_entry(entry, window, cx);
+        } else {
+            self.perform_checkout(vec![entry.clone()], FileCheckoutSource::Index, window, cx);
+        }
+    }
+
     fn perform_checkout(
         &mut self,
         entries: Vec<GitStatusEntry>,
+        source: FileCheckoutSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1909,14 +1983,14 @@ impl GitPanel {
 
             this.update_in(cx, |this, window, cx| {
                 let task = active_repository.update(cx, |repo, cx| {
-                    repo.checkout_files(
-                        "HEAD",
-                        entries
-                            .into_iter()
-                            .map(|entries| entries.repo_path)
-                            .collect(),
-                        cx,
-                    )
+                    let paths = entries
+                        .into_iter()
+                        .map(|entries| entries.repo_path)
+                        .collect();
+                    match source {
+                        FileCheckoutSource::Head => repo.checkout_files("HEAD", paths, cx),
+                        FileCheckoutSource::Index => repo.checkout_index_files(paths, cx),
+                    }
                 });
                 this.update_visible_entries(window, cx);
                 cx.notify();
@@ -1946,7 +2020,7 @@ impl GitPanel {
             this.update_in(cx, |this, window, cx| {
                 if let Err(err) = result {
                     this.update_visible_entries(window, cx);
-                    this.show_error_toast("checkout", err, cx);
+                    this.show_error_toast("restore file", err, cx);
                 }
             })
             .ok();
@@ -1997,7 +2071,7 @@ impl GitPanel {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(RestoreCancel::RestoreTrackedFiles) = prompt.await {
                 this.update_in(cx, |this, window, cx| {
-                    this.perform_checkout(entries, window, cx);
+                    this.perform_checkout(entries, FileCheckoutSource::Head, window, cx);
                 })
                 .ok();
             }
@@ -6490,22 +6564,25 @@ impl GitPanel {
         let Some(entry) = self.entries.get(ix).and_then(|e| e.status_entry()) else {
             return;
         };
-        let stage_title = if entry.status.staging().is_fully_staged() {
-            "Unstage File"
-        } else {
-            "Stage File"
-        };
-        let restore_title = if entry.status.is_created() {
-            "Trash File"
-        } else {
-            "Discard Changes"
-        };
+        let has_staged_changes = entry.status.staging().has_staged();
         let context_menu = ContextMenu::build(window, cx, |context_menu, _, _| {
             let is_created = entry.status.is_created();
+            let discard_disabled =
+                !entry.status.staging().has_unstaged() || entry.status.is_conflicted();
             context_menu
                 .context(self.focus_handle.clone())
-                .action(stage_title, ToggleStaged.boxed_clone())
-                .action(restore_title, git::RestoreFile::default().boxed_clone())
+                .when(has_staged_changes, |context_menu| {
+                    context_menu.action("Unstage File", git::UnstageFile.boxed_clone())
+                })
+                .when(!has_staged_changes, |context_menu| {
+                    context_menu.action("Stage File", git::StageFile.boxed_clone())
+                })
+                .action_disabled_when(
+                    discard_disabled,
+                    "Discard Changes",
+                    git::DiscardFileChanges::default().boxed_clone(),
+                )
+                .action("Restore File", git::RestoreFile::default().boxed_clone())
                 .separator()
                 .action_disabled_when(
                     !is_created,
@@ -7269,7 +7346,8 @@ impl Render for GitPanel {
                     .on_action(cx.listener(Self::stage_selected))
                     .on_action(cx.listener(Self::unstage_selected))
                     .on_action(cx.listener(Self::restore_tracked_files))
-                    .on_action(cx.listener(Self::revert_selected))
+                    .on_action(cx.listener(Self::discard_selected))
+                    .on_action(cx.listener(Self::restore_selected))
                     .on_action(cx.listener(Self::add_to_gitignore))
                     .on_action(cx.listener(Self::add_to_git_info_exclude))
                     .on_action(cx.listener(Self::clean_all))
@@ -8578,7 +8656,7 @@ mod tests {
 
         panel.update_in(cx, |panel, window, cx| {
             panel.selected_entry = Some(1);
-            panel.revert_selected(&git::RestoreFile::default(), window, cx);
+            panel.discard_selected(&git::DiscardFileChanges::default(), window, cx);
         });
 
         let (message, _detail) = cx

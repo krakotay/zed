@@ -1569,8 +1569,12 @@ impl GitRepository for RealGitRepository {
                 return Ok(());
             }
 
-            let output = git
-                .build_command(&["checkout", &commit, "--"])
+            let mut command = if commit.is_empty() {
+                git.build_command(&["checkout", "--"])
+            } else {
+                git.build_command(&["checkout", &commit, "--"])
+            };
+            let output = command
                 .envs(env.iter())
                 .args(paths.iter().map(|path| path.as_unix_str()))
                 .output()
@@ -4350,6 +4354,55 @@ mod tests {
         };
 
         assert_eq!(commit.tag_names(), ["v1.0.0", "v1.1.0"]);
+    }
+
+    #[gpui::test]
+    async fn test_checkout_files_from_index_preserves_staged_changes(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        let file_path = repo_dir.path().join("file.txt");
+        smol::fs::write(&file_path, "committed").await.unwrap();
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "Initial commit"]);
+
+        let repo = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        smol::fs::write(&file_path, "staged").await.unwrap();
+        repo.stage_paths(vec![repo_path("file.txt")], Arc::new(HashMap::default()))
+            .await
+            .unwrap();
+        smol::fs::write(&file_path, "unstaged").await.unwrap();
+
+        repo.checkout_files(
+            String::new(),
+            vec![repo_path("file.txt")],
+            Arc::new(HashMap::default()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            smol::fs::read_to_string(&file_path).await.unwrap(),
+            "staged"
+        );
+        let index_content = repo
+            .git_binary_in_worktree()
+            .unwrap()
+            .build_command(&["show", ":file.txt"])
+            .output()
+            .await
+            .unwrap();
+        assert!(index_content.status.success());
+        assert_eq!(String::from_utf8_lossy(&index_content.stdout), "staged");
     }
 
     #[test]

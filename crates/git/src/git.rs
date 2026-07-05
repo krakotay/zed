@@ -141,7 +141,16 @@ pub struct RenameBranch {
     pub branch: Option<String>,
 }
 
-/// Restores a file to its last committed state, discarding local changes.
+/// Discards unstaged changes in a file, restoring its contents from the index.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = git)]
+#[serde(deny_unknown_fields)]
+pub struct DiscardFileChanges {
+    #[serde(default)]
+    pub skip_prompt: bool,
+}
+
+/// Restores a file to its last committed state, discarding staged and unstaged changes.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = git, deprecated_aliases = ["editor::RevertFile"])]
 #[serde(deny_unknown_fields)]
